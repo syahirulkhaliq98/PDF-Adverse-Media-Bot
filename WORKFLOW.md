@@ -1,0 +1,298 @@
+# PostgreSQL Article Screenshot Workflow
+
+## 1. Purpose and scope
+
+[`Sorter.py`](./Sorter.py) is the entry point for processing rows in the PostgreSQL
+table configured in [`db_config.py`](./db_config.py). It selects rows whose
+`Status` is `1` or `-1`, dispatches each row to the screenshot code for its
+publication, validates the resulting PDF, and records the final status.
+
+The source-specific scripts are in [`Screenshot scripts/`](./Screenshot%20scripts).
+The sorter calls their `capture_one_article` functions directly. It does not
+call their standalone `main()` functions, so the Excel input and per-script
+SQLite queue/report workflows are not used in this DB workflow. Those existing
+standalone workflows have been left in place.
+
+After processing, the sorter writes or refreshes
+[`Screenshot_Tracking.xlsx`](./Screenshot_Tracking.xlsx) with the `Links` and
+`pdf_uuid` for every successfully captured row (`Status = 2`). The export is
+also available on its own through
+[`Generate_Screenshot_Tracking.py`](./Generate_Screenshot_Tracking.py).
+
+## 2. Database expectations
+
+The default target is `public.screenshot_table_test`. The sorter expects the
+following columns:
+
+| Column | Expected value/use |
+| --- | --- |
+| `Publication` | Publication name used to select the screenshot script |
+| `Links` | Article URL passed to the screenshot script |
+| `Title` | Article title passed to the screenshot script |
+| `Date` | Article date passed to the screenshot script |
+| `pdf_uuid` | UUID taken from the successful PDF filename; links the article row to its PDF |
+| `Status` | Integer queue state |
+| `created_dt` | Used to order rows; not otherwise processed |
+
+`pdf_uuid` may be NULL before capture. It is an output identifier, not the
+locator used to update the row.
+
+PostgreSQL identifiers are quoted by the sorter. This is significant for
+mixed-case column names such as `"Publication"`, `"Links"`, `"Title"`, `"Date"`,
+and `"Status"`. The configured schema and table name are composed as SQL
+identifiers rather than interpolated as raw SQL.
+
+The query is equivalent to:
+
+```sql
+SELECT ctid::text AS _row_ctid,
+       "Publication", "Links", "Title", "Date", "Status"
+FROM public.screenshot_table_test
+WHERE "Status" IN (1, -1)
+ORDER BY "created_dt", ctid;
+```
+
+The query also selects PostgreSQL's `ctid` system column as a temporary locator
+for the exact row. `ctid` is not a table column and is not stored. It allows
+the sorter to update a row even when `pdf_uuid` is NULL before capture.
+`created_dt` is only used for ordering; `last_modified_dt` is not read. Status
+updates are committed individually because the connection is in autocommit
+mode.
+
+The updater targets that row by `ctid` and changes it only while its status is
+still `1` or `-1`. It expects exactly one row to be affected; a zero-row or
+multi-row update raises an error. Because `ctid` can change if another
+transaction updates or rewrites the row, do not run multiple sorter instances
+or modify queued rows while a capture is in progress.
+
+## 3. Publication dispatch
+
+Publication matching strips surrounding whitespace and ignores letter case.
+The configured mapping is:
+
+| `Publication` value | Script |
+| --- | --- |
+| Antara Indonesia | [`Antara.py`](./Screenshot%20scripts/Antara.py) |
+| Bisnis | [`Bisnis.py`](./Screenshot%20scripts/Bisnis.py) |
+| CNBC Indonesia | [`CNBC_Indonesia.py`](./Screenshot%20scripts/CNBC_Indonesia.py) |
+| Daily Express | [`Daily_Express.py`](./Screenshot%20scripts/Daily_Express.py) |
+| FMT / Free Malaysia Today | [`FMT.py`](./Screenshot%20scripts/FMT.py) |
+| Channel NewsAsia | [`Channel_News_Asia.py`](./Screenshot%20scripts/Channel_News_Asia.py) |
+| Berita Harian Singapore | [`Berita_Harian_Singapore.py`](./Screenshot%20scripts/Berita_Harian_Singapore.py) |
+| Harian Metro | [`Harian_Metro.py`](./Screenshot%20scripts/Harian_Metro.py) |
+| IDN Times | [`IDN_Times.py`](./Screenshot%20scripts/IDN_Times.py) |
+| News Straits Times | [`NST.py`](./Screenshot%20scripts/NST.py) |
+| The Straits Times | [`The_Straits_Times.py`](./Screenshot%20scripts/The_Straits_Times.py) |
+| The Star | [`The_Star.py`](./Screenshot%20scripts/The_Star.py) |
+| The Sun | [`The_Sun.py`](./Screenshot%20scripts/The_Sun.py) |
+
+No fuzzy matching or aliasing is performed. If a publication value is not in
+this list, the sorter logs the unsupported value, sets that row's status to
+`-1`, and continues to the next row.
+
+## 4. Per-row processing
+
+For each selected row, the sorter:
+
+1. Converts the row to the metadata shape expected by the capture functions:
+   `url` from `Links`, `publication` from `Publication`, `title` from `Title`,
+   and `date` from `Date`. Date values with an `isoformat()` method are converted
+   to ISO text. The selected `ctid` is retained separately as a temporary row
+   locator.
+2. Imports only the source script needed for that publication.
+3. Ensures the script's output directory exists. Relative output directories
+   are resolved relative to the source script file.
+4. Calls that module's `capture_one_article` function with the database
+   metadata. The sorter does not call `process_url`, since those functions also
+   update the scripts' separate SQLite trackers.
+5. Interprets the capture result. A reported success is accepted only if the
+   returned path exists as a file and starts with the PDF signature `%PDF-`.
+6. Updates the matching PostgreSQL row:
+   - Valid PDF: parse the PDF filename stem as a UUID, then set `pdf_uuid` to
+     that UUID and `Status` to `2`.
+   - Capture failure, invalid/missing PDF, import/runtime error, or unsupported
+     publication: set `Status` to `-1`.
+
+The sorter processes rows sequentially, in `created_dt` then `pdf_uuid` order.
+It does not set an intermediate “processing” status. Until the final update, a
+row remains `1` or `-1`, so it is eligible for another run if the process exits
+before updating it. Failed rows with status `-1` are retried on every run.
+
+The generated PDF name is a UUID plus the `.pdf` extension. On success, the
+same UUID (without the extension) is saved in `pdf_uuid`, tying the database
+row to the screenshot filename. The full PDF path is printed but is not stored
+in PostgreSQL; the table has no PDF-path column in the configured workflow.
+On a failed capture, the sorter sets `Status` to `-1` and leaves any existing
+`pdf_uuid` unchanged because no new successful screenshot UUID is available.
+
+## 5. Capture implementation differences
+
+All mapped functions receive the database URL, title, publication, and date in
+the metadata dictionary. Their capture implementations differ slightly:
+
+- Antara, Bisnis, CNBC Indonesia, IDN Times, and The Sun use their
+  `BrowserManager`. The sorter starts and closes that manager for each article.
+- Daily Express receives a temporary working directory and the per-run values
+  `1` and `1` for its index and total arguments. The temporary directory is
+  removed when the capture call finishes.
+- Berita Harian Singapore, FMT, Harian Metro, News Straits Times, and The Star
+  launch/manage Playwright from their own capture functions.
+- Channel NewsAsia waits for the article title and text, then captures the
+  article container while excluding ads, games, and related-story modules.
+- The Straits Times waits for its article headline and content, then captures
+  the article while excluding inserted ad and related-story modules.
+- Berita Harian Singapore confirms the visible headline and article body, scrolls
+  to trigger lazy-loaded media, and waits for article images before capture.
+- The standalone Berita Harian Singapore script reads
+  `Screenshot scripts/Berita_Harian_Singapore_Links.xlsx` and tracks its local
+  queue in `Berita_Harian_Singapore_screenshot_tracker.db`; the sorter does not
+  use either file.
+- The standalone Channel NewsAsia script reads
+  `Screenshot scripts/Channel_News_Asia_Links.xlsx` and tracks its local queue
+  in `Channel_News_Asia_screenshot_tracker.db`; the sorter does not use either
+  file.
+
+The current configured output directories are:
+
+| Publication | Output directory |
+| --- | --- |
+| Antara Indonesia | `Screenshot scripts/screenshots_Antara` |
+| Bisnis | `Screenshot scripts/screenshots_Bisnis` |
+| CNBC Indonesia | `Screenshot scripts/screenshots_CNBC_Indonesia` |
+| Daily Express | `Screenshot scripts/screenshots_daily_express` |
+| FMT / Free Malaysia Today | `Screenshot scripts/screenshots_FMT` |
+| Channel NewsAsia | `Screenshot scripts/screenshots_Channel_News_Asia` |
+| Berita Harian Singapore | `Screenshot scripts/screenshots_Berita_Harian_Singapore` |
+| Harian Metro | `Screenshot scripts/screenshots_Harian_Metro` |
+| IDN Times | `Screenshot scripts/screenshots_IDN_Times` |
+| News Straits Times | `Screenshot scripts/screenshots_NST` |
+| The Straits Times | `Screenshot scripts/screenshots_The_Straits_Times` |
+| The Star | `Screenshot scripts/screenshots_star` |
+| The Sun | `Screenshot scripts/screenshots_Sun` |
+
+These are defined in the corresponding source scripts. The sorter makes them
+absolute relative to the source script directory at runtime.
+
+## 6. Configuration
+
+Edit [`db_config.py`](./db_config.py) or provide these environment variables:
+
+| Environment variable | Default |
+| --- | --- |
+| `SCREENSHOT_DB_HOST` | `localhost` |
+| `SCREENSHOT_DB_PORT` | `5432` |
+| `SCREENSHOT_DB_NAME` | `postgres` |
+| `SCREENSHOT_DB_USER` | `postgres` |
+| `SCREENSHOT_DB_PASSWORD` | empty string |
+| `SCREENSHOT_DB_SCHEMA` | `public` |
+| `SCREENSHOT_DB_TABLE` | `screenshot_table_test` |
+
+For example, set the connection values in the PowerShell window used to run the
+sorter:
+
+```powershell
+$env:SCREENSHOT_DB_HOST = "your-postgres-host"
+$env:SCREENSHOT_DB_PORT = "5432"
+$env:SCREENSHOT_DB_NAME = "your-database"
+$env:SCREENSHOT_DB_USER = "your-user"
+$env:SCREENSHOT_DB_PASSWORD = "your-password"
+$env:SCREENSHOT_DB_SCHEMA = "public"
+$env:SCREENSHOT_DB_TABLE = "screenshot_table_test"
+```
+
+Avoid committing real credentials. Environment variables set this way apply to
+that PowerShell session; use your organization's approved secret/configuration
+management if the job is scheduled or run persistently.
+
+## 7. Installation and execution
+
+Run these commands from the workspace root:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r .\requirements.txt
+.\.venv\Scripts\python.exe -m playwright install chromium
+.\.venv\Scripts\python.exe .\Sorter.py
+```
+
+[`requirements.txt`](./requirements.txt) includes the PostgreSQL driver and
+the libraries used by the screenshot modules. Chromium is installed separately
+for Playwright. The PostgreSQL account must be able to select from the target
+table and update `Status`. To refresh the tracking workbook without running
+screenshots, run:
+
+```powershell
+.\.venv\Scripts\python.exe .\Generate_Screenshot_Tracking.py
+```
+
+## 8. Logging and failure behavior
+
+- No matching rows: prints a message and exits without importing screenshot
+  modules.
+- PostgreSQL connection/query error: propagates and stops the run.
+- Missing `psycopg`: raises an installation instruction.
+- Import or capture error for an individual row: logs the exception, attempts
+  to set `Status = -1`, and continues.
+- Capture returns failure or the PDF check fails: sets `Status = -1` and
+  continues.
+- PostgreSQL status update affects other than exactly one row: raises an error.
+  The run stops because the database update cannot be confirmed.
+
+The database stores the status and successful screenshot UUID. Failure details
+and full PDF paths are currently written to the console, not to additional
+table columns or a log file. If an update itself fails, the sorter cannot
+guarantee the row's final status.
+
+## 9. Operational notes and review points
+
+- Run [`Sorter.py`](./Sorter.py) for the PostgreSQL workflow. Running a source
+  script directly invokes its legacy standalone workflow, which reads that
+  script's Excel/CSV input and uses its local SQLite tracker.
+- The sorter is sequential and does not claim rows before capture. Avoid
+  running multiple sorter instances at the same time; concurrent instances
+  could capture the same queued row.
+- A capture can produce a PDF but still end with `Status = -1` if the database
+  update fails. Check the console and output directory before retrying.
+- Because `-1` rows are selected again, repeated failures will be retried on
+  each invocation. There is no retry limit or automatic delay in the sorter.
+- The metadata passed to capture functions is taken from the database, but
+  whether each field appears in the final PDF depends on that source script's
+  existing template.
+
+### Repairing the reported Harian Metro run
+
+The reported run successfully created
+`3318b4f4c500463e8815167f076ebf80.pdf`, but its database update failed because
+the selected row had `pdf_uuid = NULL`. To link that existing PDF instead of
+capturing it again, first confirm the URL identifies exactly one queued row:
+
+```sql
+SELECT COUNT(*)
+FROM public.screenshot_table_test
+WHERE "Links" = 'https://www.hmetro.com.my/mutakhir/2025/09/1268007/penganggur-didakwa-simpan-beruk-tanpa-lesen'
+  AND "Status" = 1
+  AND pdf_uuid IS NULL;
+```
+
+Only if the count is exactly one and the PDF exists, set its UUID and status:
+
+```sql
+UPDATE public.screenshot_table_test
+SET pdf_uuid = '3318b4f4-c500-463e-8815-167f076ebf80'::uuid,
+    "Status" = 2
+WHERE "Links" = 'https://www.hmetro.com.my/mutakhir/2025/09/1268007/penganggur-didakwa-simpan-beruk-tanpa-lesen'
+  AND "Status" = 1
+  AND pdf_uuid IS NULL
+RETURNING "Links", pdf_uuid, "Status";
+```
+
+The `pdf_uuid` value above is the UUID parsed from that PDF's filename. Do not
+run the update if the count is not exactly one.
+
+## 10. Validation performed
+
+The reported live Harian Metro run confirmed that Playwright launched, captured
+the article, and wrote a valid-looking PDF; its subsequent database update
+failed because `pdf_uuid` was NULL. After the sorter change, syntax checks and
+mocked tests verified UUID extraction from the PDF filename, storage of that
+UUID with `Status = 2`, ctid-based row targeting, and failure status handling.
+The revised PostgreSQL update has not been run against the live database yet.

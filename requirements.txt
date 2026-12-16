@@ -1,0 +1,9 @@
+psycopg[binary]>=3.1,<4
+psycopg2-binary>=2.9,<3
+playwright>=1.40
+playwright-stealth>=1.0.6,<2
+Pillow>=10
+fpdf2>=2.7
+openpyxl>=3.1
+requests
+pandas>=2.1,<4

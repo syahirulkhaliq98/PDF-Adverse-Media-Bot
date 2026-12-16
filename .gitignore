@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+/Screenshot scripts/__pycache__/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables and secrets
+.env
+.env.*
+
+# Screenshots Folders
+/Screenshot scripts/screenshots_Berita_Harian_Singapore/
+/Screenshot scripts/screenshots_Harian_Metro/
+/Screenshot scripts/screenshots_Sun/
+/Screenshot scripts/screenshots_Bisnis/
+/Screenshot scripts/screenshots_daily_express/
+/Screenshot scripts/screenshots_FMT/
+/Screenshot scripts/screenshots_IDN_Times/
+/Screenshot scripts/screenshots_NST/
+/Screenshot scripts/screenshots_star/
+/Screenshot scripts/screenshots_The_Straits_Times/
+/Screenshot scripts/screenshots_Kompas/
+
+# Excel temporary files
+~$*.xlsx
+
+# Python logs
+*.log
+
+# SQLite databases (if generated locally)
+*.db
+*.sqlite3
+
+# Excel files
+*.xlsx
+*.xls
+*.xlsm
