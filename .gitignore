@@ -25,6 +25,7 @@ env/
 /Screenshot scripts/screenshots_star/
 /Screenshot scripts/screenshots_The_Straits_Times/
 /Screenshot scripts/screenshots_Kompas/
+/Screenshot scripts/screenshots_Channel_News_Asia/
 
 # Excel temporary files
 ~$*.xlsx
