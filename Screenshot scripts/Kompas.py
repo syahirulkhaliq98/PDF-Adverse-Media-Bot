@@ -63,8 +63,19 @@ TITLE_FONT_SIZE_LONG = 9
 # ── Last page empty‑page removal ──
 MIN_LAST_PAGE_CONTENT_RATIO = 0.10
 
-_LOGO_CANDIDATES = ["halocheck_logo.png", "thumbnail_halocheck_logo_original.png", "logo.png"]
-LOGO_PATH = next((BASE_DIR / n for n in _LOGO_CANDIDATES if (BASE_DIR / n).exists()), None)
+_LOGO_CANDIDATES = [
+    BASE_DIR.parent / "verity_logo_thumbnail.png",
+    BASE_DIR / "verity_logo_thumbnail.png",
+    "halocheck_logo.png",
+    "thumbnail_halocheck_logo_original.png",
+    "logo.png",
+]
+LOGO_PATH = next(
+    (Path(n) if isinstance(n, Path) else BASE_DIR / n
+     for n in _LOGO_CANDIDATES
+     if (Path(n) if isinstance(n, Path) else BASE_DIR / n).exists()),
+    None,
+)
 
 A4_W_MM, A4_H_MM   = 210, 297
 MARGIN_MM           = 10
@@ -303,10 +314,17 @@ class PDFReport(FPDF):
 
     def header(self):
         if LOGO_PATH and LOGO_PATH.exists():
+            with Image.open(LOGO_PATH) as logo_image:
+                logo_width_px, logo_height_px = logo_image.size
+            logo_width_mm = 48
+            logo_height_mm = logo_width_mm * logo_height_px / logo_width_px
+            if logo_height_mm > 28:
+                logo_height_mm = 28
+                logo_width_mm = logo_height_mm * logo_width_px / logo_height_px
             self.image(str(LOGO_PATH),
-                       x=self.w - self.r_margin - 37 + 7,
-                       y=-2, w=37, h=37)
-        text_width = self.w - 3 * self.l_margin - 52
+                       x=self.w - self.r_margin - logo_width_mm,
+                       y=2, w=logo_width_mm, h=logo_height_mm)
+        text_width = self.w - self.l_margin - self.r_margin - (52 if LOGO_PATH else 0)
         self.set_y(5)
         self.set_font("Helvetica", "", self.title_font_size)
         self.cell(text_width, 7, sanitize(self.title_text), 0, 1)

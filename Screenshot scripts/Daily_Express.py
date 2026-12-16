@@ -72,9 +72,16 @@ CLOSE_BUTTONS = [
 ]
 
 LOGO_PATH = None
-for candidate in ["halocheck_logo.png", "thumbnail_halocheck_logo_original.png", "logo.png"]:
-    if Path(candidate).exists():
-        LOGO_PATH = Path(candidate)
+BASE_DIR = Path(__file__).resolve().parent
+for candidate in [
+    BASE_DIR.parent / "verity_logo_thumbnail.png",
+    BASE_DIR / "verity_logo_thumbnail.png",
+    BASE_DIR / "halocheck_logo.png",
+    BASE_DIR / "thumbnail_halocheck_logo_original.png",
+    BASE_DIR / "logo.png",
+]:
+    if candidate.exists():
+        LOGO_PATH = candidate
         break
 
 # A4 layout
@@ -126,8 +133,21 @@ class DailyExpressPDF(FPDF):
 
     def header(self):
         if LOGO_PATH and LOGO_PATH.exists():
-            self.image(str(LOGO_PATH), x=self.w - self.r_margin - 37 + 7, y=-2, w=37, h=37)
-        text_width = self.w - 3 * self.l_margin - 52
+            with Image.open(LOGO_PATH) as logo_image:
+                logo_width_px, logo_height_px = logo_image.size
+            logo_width_mm = 48
+            logo_height_mm = logo_width_mm * logo_height_px / logo_width_px
+            if logo_height_mm > 28:
+                logo_height_mm = 28
+                logo_width_mm = logo_height_mm * logo_width_px / logo_height_px
+            self.image(
+                str(LOGO_PATH),
+                x=self.w - self.r_margin - logo_width_mm,
+                y=2,
+                w=logo_width_mm,
+                h=logo_height_mm,
+            )
+        text_width = self.w - self.l_margin - self.r_margin - (52 if LOGO_PATH else 0)
         self.set_y(5)
         self.set_font("Helvetica", "", 11)
         self.cell(text_width, 7, sanitize(self.title_text), 0, new_x=XPos.LMARGIN, new_y=YPos.NEXT)

@@ -31,14 +31,18 @@ IMAGE_LOAD_TIMEOUT_MS = 20000
 PAGE_SETTLE_DELAY_MS = 2500
 
 LOGO_CANDIDATES = (
+    BASE_DIR.parent / "verity_logo_thumbnail.png",
+    BASE_DIR / "verity_logo_thumbnail.png",
     "halocheck_logo.png",
     "thumbnail_halocheck_logo_original.png",
     "logo.png",
 )
-LOGO_PATH = next(
-    (BASE_DIR / name for name in LOGO_CANDIDATES if (BASE_DIR / name).exists()),
-    None,
-)
+LOGO_PATH = None
+for candidate in LOGO_CANDIDATES:
+    path = Path(candidate) if isinstance(candidate, Path) else BASE_DIR / candidate
+    if path.exists():
+        LOGO_PATH = path
+        break
 
 A4_W_MM, A4_H_MM = 210, 297
 MARGIN_MM = 10
@@ -106,15 +110,22 @@ class PDFReport(FPDF):
 
     def header(self):
         if LOGO_PATH:
+            with Image.open(LOGO_PATH) as logo_image:
+                logo_width_px, logo_height_px = logo_image.size
+            logo_width_mm = 48
+            logo_height_mm = logo_width_mm * logo_height_px / logo_width_px
+            if logo_height_mm > 28:
+                logo_height_mm = 28
+                logo_width_mm = logo_height_mm * logo_width_px / logo_height_px
             self.image(
                 str(LOGO_PATH),
-                x=self.w - self.r_margin - 37 + 7,
-                y=-2,
-                w=37,
-                h=37,
+                x=self.w - self.r_margin - logo_width_mm,
+                y=2,
+                w=logo_width_mm,
+                h=logo_height_mm,
             )
 
-        text_width = self.w - 3 * self.l_margin - 52
+        text_width = self.w - self.l_margin - self.r_margin - (52 if LOGO_PATH else 0)
         self.set_y(5)
         self.set_font("Helvetica", "", 10 if len(self.title_text) > 90 else 11)
         self.cell(

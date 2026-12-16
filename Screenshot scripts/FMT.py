@@ -35,12 +35,16 @@ MAX_RETRIES = 3
 CAPTURE_WIDTH = 1280
 
 _LOGO_CANDIDATES = [
+    BASE_DIR.parent / "verity_logo_thumbnail.png",
+    BASE_DIR / "verity_logo_thumbnail.png",
     "halocheck_logo.png",
     "thumbnail_halocheck_logo_original.png",
     "logo.png",
 ]
 LOGO_PATH = next(
-    (BASE_DIR / name for name in _LOGO_CANDIDATES if (BASE_DIR / name).exists()),
+    (Path(name) if isinstance(name, Path) else BASE_DIR / name
+     for name in _LOGO_CANDIDATES
+     if (Path(name) if isinstance(name, Path) else BASE_DIR / name).exists()),
     None,
 )
 
@@ -225,14 +229,21 @@ class PDFReport(FPDF):
 
     def header(self):
         if LOGO_PATH and LOGO_PATH.exists():
+            with Image.open(LOGO_PATH) as logo_image:
+                logo_width_px, logo_height_px = logo_image.size
+            logo_width_mm = 48
+            logo_height_mm = logo_width_mm * logo_height_px / logo_width_px
+            if logo_height_mm > 28:
+                logo_height_mm = 28
+                logo_width_mm = logo_height_mm * logo_width_px / logo_height_px
             self.image(
                 str(LOGO_PATH),
-                x=self.w - self.r_margin - 37 + 7,
-                y=-2,
-                w=37,
-                h=37,
+                x=self.w - self.r_margin - logo_width_mm,
+                y=2,
+                w=logo_width_mm,
+                h=logo_height_mm,
             )
-        text_width = self.w - 3 * self.l_margin - 52
+        text_width = self.w - self.l_margin - self.r_margin - (52 if LOGO_PATH else 0)
         font_size = 10 if len(self.title_text) > 90 else 11
         self.set_y(5)
         self.set_font("Helvetica", "", font_size)
