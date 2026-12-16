@@ -78,6 +78,7 @@ The configured mapping is:
 | Daily Express | [`Daily_Express.py`](./Screenshot%20scripts/Daily_Express.py) |
 | FMT / Free Malaysia Today | [`FMT.py`](./Screenshot%20scripts/FMT.py) |
 | Channel NewsAsia | [`Channel_News_Asia.py`](./Screenshot%20scripts/Channel_News_Asia.py) |
+| Berita Harian | [`Berita_Harian.py`](./Screenshot%20scripts/Berita_Harian.py) |
 | Berita Harian Singapore | [`Berita_Harian_Singapore.py`](./Screenshot%20scripts/Berita_Harian_Singapore.py) |
 | Harian Metro | [`Harian_Metro.py`](./Screenshot%20scripts/Harian_Metro.py) |
 | IDN Times | [`IDN_Times.py`](./Screenshot%20scripts/IDN_Times.py) |
@@ -143,6 +144,12 @@ the metadata dictionary. Their capture implementations differ slightly:
   the article while excluding inserted ad and related-story modules.
 - Berita Harian Singapore confirms the visible headline and article body, scrolls
   to trigger lazy-loaded media, and waits for article images before capture.
+- Berita Harian confirms the visible headline and article body, then captures
+  the `.page-wrapper` container, including the headline, byline, and article
+  media.
+- The standalone Berita Harian script reads
+  `Screenshot scripts/Berita_Harian_Links.xlsx` and tracks its local queue in
+  `Berita_Harian_screenshot_tracker.db`; the sorter does not use either file.
 - The standalone Berita Harian Singapore script reads
   `Screenshot scripts/Berita_Harian_Singapore_Links.xlsx` and tracks its local
   queue in `Berita_Harian_Singapore_screenshot_tracker.db`; the sorter does not
@@ -162,6 +169,7 @@ The current configured output directories are:
 | Daily Express | `Screenshot scripts/screenshots_daily_express` |
 | FMT / Free Malaysia Today | `Screenshot scripts/screenshots_FMT` |
 | Channel NewsAsia | `Screenshot scripts/screenshots_Channel_News_Asia` |
+| Berita Harian | `Screenshot scripts/screenshots_Berita_Harian` |
 | Berita Harian Singapore | `Screenshot scripts/screenshots_Berita_Harian_Singapore` |
 | Harian Metro | `Screenshot scripts/screenshots_Harian_Metro` |
 | IDN Times | `Screenshot scripts/screenshots_IDN_Times` |

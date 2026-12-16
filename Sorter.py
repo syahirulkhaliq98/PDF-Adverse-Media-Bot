@@ -24,6 +24,8 @@ PUBLICATION_MODULES = {
     "fmt": "FMT",
     "free malaysia today": "FMT",
     "channel news asia": "Channel_News_Asia",
+    "berita harian": "Berita_Harian",
+    "bharian": "Berita_Harian",
     "berita harian singapore": "Berita_Harian_Singapore",
     "harian metro": "Harian_Metro",
     "idn times": "IDN_Times",
