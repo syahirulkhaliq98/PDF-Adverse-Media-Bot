@@ -27,6 +27,15 @@ env/
 /Screenshot scripts/screenshots_Kompas/
 /Screenshot scripts/screenshots_Channel_News_Asia/
 /Screenshot scripts/screenshots_Berita_Harian/
+/Screenshot scripts/screenshots_Borneo_Post/
+/Screenshot scripts/screenshots_The_Edge/
+/Screenshot scripts/screenshots_Jakarta_Globe/
+/Screenshot scripts/screenshots_Antara/
+/Screenshot scripts/screenshots_CNBC_Indonesia/
+/Screenshot scripts/screenshots_Kumparan/
+/Screenshot scripts/screenshots_Liputan6/
+/Screenshot scripts/screenshots_Republika/
+/Screenshot scripts/screenshots_Okezone/
 
 # Excel temporary files
 ~$*.xlsx
@@ -34,7 +43,7 @@ env/
 # Python logs
 *.log
 
-# SQLite databases (if generated locally)
+# SQLite databases
 *.db
 *.sqlite3
 

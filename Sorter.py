@@ -18,6 +18,9 @@ from Generate_Screenshot_Tracking import export_tracking_report
 
 PUBLICATION_MODULES = {
     "antara indonesia": "Antara",
+    "borneo post": "Borneo_Post",
+    "the borneo post": "Borneo_Post",
+    "borneo post online": "Borneo_Post",
     "bisnis": "Bisnis",
     "cnbc indonesia": "CNBC_Indonesia",
     "daily express": "Daily_Express",
@@ -29,9 +32,17 @@ PUBLICATION_MODULES = {
     "berita harian singapore": "Berita_Harian_Singapore",
     "harian metro": "Harian_Metro",
     "idn times": "IDN_Times",
+    "jakarta globe": "Jakarta Globe",
+    "kumparan": "Kumparan",
+    "liputan": "Liputan6",
+    "liputan6": "Liputan6",
     "new straits times": "NST",
+    "okezone": "Okezone",
+    "republika": "Republika",
     "the straits times singapore": "The_Straits_Times",
     "the star": "The_Star",
+    "the edge": "The Edge",
+    "the edge malaysia": "The Edge",
     "the sun": "The_Sun",
     "kompas indonesia": "Kompas"
 }

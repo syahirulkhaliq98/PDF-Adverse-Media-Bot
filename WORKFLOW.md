@@ -73,6 +73,7 @@ The configured mapping is:
 | `Publication` value | Script |
 | --- | --- |
 | Antara Indonesia | [`Antara.py`](./Screenshot%20scripts/Antara.py) |
+| Borneo Post | [`Borneo_Post.py`](./Screenshot%20scripts/Borneo_Post.py) |
 | Bisnis | [`Bisnis.py`](./Screenshot%20scripts/Bisnis.py) |
 | CNBC Indonesia | [`CNBC_Indonesia.py`](./Screenshot%20scripts/CNBC_Indonesia.py) |
 | Daily Express | [`Daily_Express.py`](./Screenshot%20scripts/Daily_Express.py) |
@@ -82,9 +83,15 @@ The configured mapping is:
 | Berita Harian Singapore | [`Berita_Harian_Singapore.py`](./Screenshot%20scripts/Berita_Harian_Singapore.py) |
 | Harian Metro | [`Harian_Metro.py`](./Screenshot%20scripts/Harian_Metro.py) |
 | IDN Times | [`IDN_Times.py`](./Screenshot%20scripts/IDN_Times.py) |
+| Jakarta Globe | [`Jakarta Globe.py`](./Screenshot%20scripts/Jakarta%20Globe.py) |
+| Kumparan | [`Kumparan.py`](./Screenshot%20scripts/Kumparan.py) |
+| Liputan / Liputan6 | [`Liputan6.py`](./Screenshot%20scripts/Liputan6.py) |
+| Okezone | [`Okezone.py`](./Screenshot%20scripts/Okezone.py) |
+| Republika | [`Republika.py`](./Screenshot%20scripts/Republika.py) |
 | News Straits Times | [`NST.py`](./Screenshot%20scripts/NST.py) |
 | The Straits Times | [`The_Straits_Times.py`](./Screenshot%20scripts/The_Straits_Times.py) |
 | The Star | [`The_Star.py`](./Screenshot%20scripts/The_Star.py) |
+| The Edge / The Edge Malaysia | [`The Edge.py`](./Screenshot%20scripts/The%20Edge.py) |
 | The Sun | [`The_Sun.py`](./Screenshot%20scripts/The_Sun.py) |
 
 No fuzzy matching or aliasing is performed. If a publication value is not in
@@ -142,11 +149,53 @@ the metadata dictionary. Their capture implementations differ slightly:
   article container while excluding ads, games, and related-story modules.
 - The Straits Times waits for its article headline and content, then captures
   the article while excluding inserted ad and related-story modules.
+- The Edge Malaysia waits for the rendered headline and article paragraphs,
+  falls back to the page's headline metadata if the title slot remains empty,
+  and captures the article container containing both title and body.
+- Jakarta Globe waits for its `#article-page` headline and `.body-content`
+  paragraphs, then captures the article while removing inline ads and related
+  story blocks.
+- Kumparan captures the title cover and `#content-wrapper` article paragraphs
+  from the page's initial position before slicing the image into PDF pages.
+- Liputan6 captures `article.main` from the page's initial position, including
+  the headline, article media, and paragraphs, before slicing it into PDF pages.
+- Okezone captures `section.section.article`, including its headline and article
+  paragraphs, while removing inline ads, related-story modules, and embedded
+  video before slicing it into PDF pages.
+- Republika captures `#detail .main-content__left` from the page's initial
+  position, preserving the headline and article paragraphs while removing
+  inline ads and related-content blocks before slicing it into PDF pages.
 - Berita Harian Singapore confirms the visible headline and article body, scrolls
   to trigger lazy-loaded media, and waits for article images before capture.
 - Berita Harian confirms the visible headline and article body, then captures
   the `.page-wrapper` container, including the headline, byline, and article
   media.
+- Borneo Post waits for the `article.post` headline and `.post-content`
+  article text, then captures the article container. HTTP 403 responses stop
+  retries and are reported as a possible site security/CAPTCHA challenge. To
+  open a visible browser for a person to complete verification, set
+  `BORNEO_POST_HEADLESS=0`; the script does not solve or bypass challenges.
+- The standalone Borneo Post script reads
+  `Screenshot scripts/Borneo_Post_Links.xlsx` and tracks its local queue in
+  `Borneo_Post_screenshot_tracker.db`; the sorter does not use either file.
+- The standalone The Edge Malaysia script reads
+  `Screenshot scripts/The_Edge_Links.xlsx` and tracks its local queue in
+  `The_Edge_screenshot_tracker.db`; the sorter does not use either file.
+- The standalone Jakarta Globe script reads
+  `Screenshot scripts/Jakarta_Globe_Links.xlsx` and tracks its local queue in
+  `Jakarta_Globe_screenshot_tracker.db`; the sorter does not use either file.
+- The standalone Kumparan script reads
+  `Screenshot scripts/Kumparan_Links.xlsx` and tracks its local queue in
+  `Kumparan_screenshot_tracker.db`; the sorter does not use either file.
+- The standalone Liputan6 script reads
+  `Screenshot scripts/Liputan6_Links.xlsx` and tracks its local queue in
+  `Liputan6_screenshot_tracker.db`; the sorter does not use either file.
+- The standalone Okezone script reads
+  `Screenshot scripts/Okezone_Links.xlsx` and tracks its local queue in
+  `Okezone_screenshot_tracker.db`; the sorter does not use either file.
+- The standalone Republika script reads
+  `Screenshot scripts/Republika_Links.xlsx` and tracks its local queue in
+  `Republika_screenshot_tracker.db`; the sorter does not use either file.
 - The standalone Berita Harian script reads
   `Screenshot scripts/Berita_Harian_Links.xlsx` and tracks its local queue in
   `Berita_Harian_screenshot_tracker.db`; the sorter does not use either file.
@@ -164,6 +213,7 @@ The current configured output directories are:
 | Publication | Output directory |
 | --- | --- |
 | Antara Indonesia | `Screenshot scripts/screenshots_Antara` |
+| Borneo Post | `Screenshot scripts/screenshots_Borneo_Post` |
 | Bisnis | `Screenshot scripts/screenshots_Bisnis` |
 | CNBC Indonesia | `Screenshot scripts/screenshots_CNBC_Indonesia` |
 | Daily Express | `Screenshot scripts/screenshots_daily_express` |
@@ -175,6 +225,12 @@ The current configured output directories are:
 | IDN Times | `Screenshot scripts/screenshots_IDN_Times` |
 | News Straits Times | `Screenshot scripts/screenshots_NST` |
 | The Straits Times | `Screenshot scripts/screenshots_The_Straits_Times` |
+| The Edge Malaysia | `Screenshot scripts/screenshots_The_Edge` |
+| Jakarta Globe | `Screenshot scripts/screenshots_Jakarta_Globe` |
+| Kumparan | `Screenshot scripts/screenshots_Kumparan` |
+| Liputan6 | `Screenshot scripts/screenshots_Liputan6` |
+| Okezone | `Screenshot scripts/screenshots_Okezone` |
+| Republika | `Screenshot scripts/screenshots_Republika` |
 | The Star | `Screenshot scripts/screenshots_star` |
 | The Sun | `Screenshot scripts/screenshots_Sun` |
 
