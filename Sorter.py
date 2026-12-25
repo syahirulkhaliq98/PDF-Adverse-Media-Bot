@@ -47,6 +47,10 @@ PUBLICATION_MODULES = {
     "kompas indonesia": "Kompas"
 }
 
+WORKER_CONCURRENCY = 3
+PROCESSING_STATUS = 3
+
+
 BROWSER_MANAGER_MODULES = {
     "Antara",
     "Bisnis",
@@ -61,14 +65,14 @@ def qualified_table(sql: Any, schema: str, table: str) -> Any:
     return sql.Identifier(schema, table)
 
 
-def load_pending_rows(connection: Any) -> list:
+def claim_next_row(connection: Any) -> Optional[Dict[str, Any]]:
     from psycopg.rows import dict_row
     from psycopg import sql
 
-    query = sql.SQL(
-        'SELECT ctid::text AS _row_ctid, {publication}, {links}, {title}, {date}, {status} '
+    select_query = sql.SQL(
+        'SELECT {publication}, {links}, {title}, {date} '
         'FROM {table} WHERE {status} IN (1, -1) '
-        'ORDER BY {created}, ctid'
+        'ORDER BY {created}, {links} LIMIT 1 FOR UPDATE SKIP LOCKED'
     ).format(
         publication=sql.Identifier("Publication"),
         links=sql.Identifier("Links"),
@@ -78,14 +82,35 @@ def load_pending_rows(connection: Any) -> list:
         table=qualified_table(sql, DB_SCHEMA, DB_TABLE),
         created=sql.Identifier("created_dt"),
     )
-    with connection.cursor(row_factory=dict_row) as cursor:
-        cursor.execute(query)
-        return cursor.fetchall()
+    update_query = sql.SQL(
+        'UPDATE {table} SET {status} = %s '
+        'WHERE {links} = %s AND {status} IN (1, -1)'
+    ).format(
+        table=qualified_table(sql, DB_SCHEMA, DB_TABLE),
+        links=sql.Identifier("Links"),
+        status=sql.Identifier("Status"),
+    )
+
+    with connection.transaction():
+        with connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(select_query)
+            row = cursor.fetchone()
+            if row is None:
+                return None
+
+            cursor.execute(update_query, (PROCESSING_STATUS, row["Links"]))
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    "Expected Links to identify exactly one queued row; "
+                    f"found {cursor.rowcount} rows for {row['Links']!r}. "
+                    "The claim was rolled back."
+                )
+    return row
 
 
 def update_status(
     connection: Any,
-    row_ctid: str,
+    link: str,
     status: int,
     screenshot_uuid: Optional[uuid.UUID] = None,
 ) -> None:
@@ -94,30 +119,33 @@ def update_status(
     if screenshot_uuid is None:
         query = sql.SQL(
             "UPDATE {table} SET {status} = %s "
-            "WHERE ctid = %s::tid AND {status} IN (1, -1)"
+            "WHERE {links} = %s AND {status} = %s"
         ).format(
             table=qualified_table(sql, DB_SCHEMA, DB_TABLE),
+            links=sql.Identifier("Links"),
             status=sql.Identifier("Status"),
         )
-        parameters = (status, row_ctid)
+        parameters = (status, link, PROCESSING_STATUS)
     else:
         query = sql.SQL(
             "UPDATE {table} SET {status} = %s, {pdf_uuid} = %s "
-            "WHERE ctid = %s::tid AND {status} IN (1, -1)"
+            "WHERE {links} = %s AND {status} = %s"
         ).format(
             table=qualified_table(sql, DB_SCHEMA, DB_TABLE),
+            links=sql.Identifier("Links"),
             status=sql.Identifier("Status"),
             pdf_uuid=sql.Identifier("pdf_uuid"),
         )
-        parameters = (status, screenshot_uuid, row_ctid)
+        parameters = (status, screenshot_uuid, link, PROCESSING_STATUS)
 
-    with connection.cursor() as cursor:
-        cursor.execute(query, parameters)
-        if cursor.rowcount != 1:
-            raise RuntimeError(
-                f"Expected to update one row for ctid={row_ctid}; "
-                f"updated {cursor.rowcount}."
-            )
+    with connection.transaction():
+        with connection.cursor() as cursor:
+            cursor.execute(query, parameters)
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    f"Expected Links to identify one in-progress row for {link!r}; "
+                    f"updated {cursor.rowcount}."
+                )
 
 
 def get_metadata(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -189,37 +217,61 @@ async def capture_article(
     return True, str(pdf_path), screenshot_uuid
 
 
-async def process_rows(connection: Any, rows: list) -> None:
-    total = len(rows)
-    for index, row in enumerate(rows, start=1):
-        metadata = get_metadata(row)
-        row_ctid = row["_row_ctid"]
-        publication = metadata["publication"]
-        module_name = PUBLICATION_MODULES.get(str(publication or "").strip().casefold())
-        print(f"[{index}/{total}] {publication}: {metadata['url']}")
+async def process_worker(worker_id: int, psycopg: Any) -> int:
+    processed = 0
+    with psycopg.connect(**DB_CONFIG) as connection:
+        while True:
+            row = claim_next_row(connection)
+            if row is None:
+                return processed
 
-        if module_name is None:
-            reason = f"No screenshot script configured for publication {publication!r}"
-            print(f"  FAILED: {reason}")
-            update_status(connection, row_ctid, -1)
-            continue
+            processed += 1
+            metadata = get_metadata(row)
+            link = metadata["url"]
+            publication = metadata["publication"]
+            module_name = PUBLICATION_MODULES.get(
+                str(publication or "").strip().casefold()
+            )
+            print(f"[Worker {worker_id}] {publication}: {link}")
 
-        try:
-            module = importlib.import_module(module_name)
-            success, result, screenshot_uuid = await capture_article(module, metadata)
-        except Exception as error:
-            print(f"  FAILED: {type(error).__name__}: {error}")
-            update_status(connection, row_ctid, -1)
-            continue
+            if module_name is None:
+                reason = (
+                    f"No screenshot script configured for publication {publication!r}"
+                )
+                print(f"  FAILED: {reason}")
+                update_status(connection, link, -1)
+                continue
 
-        if success:
-            if screenshot_uuid is None:
-                raise RuntimeError("Successful capture did not provide a screenshot UUID.")
-            update_status(connection, row_ctid, 2, screenshot_uuid)
-            print(f"  DONE: {result} (pdf_uuid={screenshot_uuid})")
-        else:
-            update_status(connection, row_ctid, -1)
-            print(f"  FAILED: {result}")
+            try:
+                module = importlib.import_module(module_name)
+                success, result, screenshot_uuid = await capture_article(
+                    module, metadata
+                )
+                if success and screenshot_uuid is None:
+                    raise RuntimeError(
+                        "Successful capture did not provide a screenshot UUID."
+                    )
+            except Exception as error:
+                print(f"  FAILED: {type(error).__name__}: {error}")
+                update_status(connection, link, -1)
+                continue
+
+            if success:
+                update_status(connection, link, 2, screenshot_uuid)
+                print(f"  DONE: {result} (pdf_uuid={screenshot_uuid})")
+            else:
+                update_status(connection, link, -1)
+                print(f"  FAILED: {result}")
+
+
+async def process_rows(psycopg: Any) -> int:
+    worker_results = await asyncio.gather(
+        *(
+            process_worker(worker_id, psycopg)
+            for worker_id in range(1, WORKER_CONCURRENCY + 1)
+        )
+    )
+    return sum(worker_results)
 
 
 async def main() -> None:
@@ -231,16 +283,15 @@ async def main() -> None:
             "'python -m pip install -r requirements.txt'."
         ) from error
 
-    with psycopg.connect(**DB_CONFIG) as connection:
-        connection.autocommit = True
-        rows = load_pending_rows(connection)
-        if not rows:
-            print("No rows with Status 1 or -1. Nothing to process.")
-            export_tracking_report(connection)
-            return
+    print(f"Starting {WORKER_CONCURRENCY} screenshot workers.")
+    processed = await process_rows(psycopg)
+    if not processed:
+        print(
+            "No rows were claimed; the queue may be empty or available rows "
+            "may currently be locked."
+        )
 
-        print(f"Found {len(rows)} row(s) to process.")
-        await process_rows(connection, rows)
+    with psycopg.connect(**DB_CONFIG) as connection:
         export_tracking_report(connection)
 
 

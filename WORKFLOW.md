@@ -31,39 +31,36 @@ following columns:
 | `Title` | Article title passed to the screenshot script |
 | `Date` | Article date passed to the screenshot script |
 | `pdf_uuid` | UUID taken from the successful PDF filename; links the article row to its PDF |
-| `Status` | Integer queue state |
+| `Status` | Integer queue state: `1` pending, `-1` failed/retry, `3` in progress, `2` complete |
 | `created_dt` | Used to order rows; not otherwise processed |
 
 `pdf_uuid` may be NULL before capture. It is an output identifier, not the
-locator used to update the row.
+locator used to update the row. `Links` must uniquely identify each row because
+the sorter uses it to claim and update work. Claims and final updates check that
+exactly one row was affected; a duplicate link stops the claim transaction.
 
 PostgreSQL identifiers are quoted by the sorter. This is significant for
 mixed-case column names such as `"Publication"`, `"Links"`, `"Title"`, `"Date"`,
 and `"Status"`. The configured schema and table name are composed as SQL
 identifiers rather than interpolated as raw SQL.
 
-The query is equivalent to:
+The worker's candidate selection is equivalent to:
 
 ```sql
-SELECT ctid::text AS _row_ctid,
-       "Publication", "Links", "Title", "Date", "Status"
+SELECT "Publication", "Links", "Title", "Date"
 FROM public.screenshot_table_test
 WHERE "Status" IN (1, -1)
-ORDER BY "created_dt", ctid;
+ORDER BY "created_dt", "Links"
+LIMIT 1
+FOR UPDATE SKIP LOCKED;
 ```
 
-The query also selects PostgreSQL's `ctid` system column as a temporary locator
-for the exact row. `ctid` is not a table column and is not stored. It allows
-the sorter to update a row even when `pdf_uuid` is NULL before capture.
-`created_dt` is only used for ordering; `last_modified_dt` is not read. Status
-updates are committed individually because the connection is in autocommit
-mode.
-
-The updater targets that row by `ctid` and changes it only while its status is
-still `1` or `-1`. It expects exactly one row to be affected; a zero-row or
-multi-row update raises an error. Because `ctid` can change if another
-transaction updates or rewrites the row, do not run multiple sorter instances
-or modify queued rows while a capture is in progress.
+Each worker locks one available row, changes its status to `3`, then commits
+that short transaction before starting capture. `SKIP LOCKED` lets other
+workers or sorter instances claim different rows rather than wait for the
+claimed row. Status updates match the unique `Links` value and require the row
+to still be in status `3`. Each claim and final update is its own transaction;
+no database lock is held during browser capture.
 
 ## 3. Publication dispatch
 
@@ -102,29 +99,44 @@ this list, the sorter logs the unsupported value, sets that row's status to
 
 For each selected row, the sorter:
 
-1. Converts the row to the metadata shape expected by the capture functions:
+1. Claims one row by changing status `1` or `-1` to `3` in a short transaction.
+   Concurrent workers skip rows already locked or claimed.
+2. Converts the row to the metadata shape expected by the capture functions:
    `url` from `Links`, `publication` from `Publication`, `title` from `Title`,
    and `date` from `Date`. Date values with an `isoformat()` method are converted
-   to ISO text. The selected `ctid` is retained separately as a temporary row
-   locator.
-2. Imports only the source script needed for that publication.
-3. Ensures the script's output directory exists. Relative output directories
+   to ISO text.
+3. Imports only the source script needed for that publication.
+4. Ensures the script's output directory exists. Relative output directories
    are resolved relative to the source script file.
-4. Calls that module's `capture_one_article` function with the database
+5. Calls that module's `capture_one_article` function with the database
    metadata. The sorter does not call `process_url`, since those functions also
    update the scripts' separate SQLite trackers.
-5. Interprets the capture result. A reported success is accepted only if the
+6. Interprets the capture result. A reported success is accepted only if the
    returned path exists as a file and starts with the PDF signature `%PDF-`.
-6. Updates the matching PostgreSQL row:
+7. Updates the matching PostgreSQL row, only if its status remains `3`:
    - Valid PDF: parse the PDF filename stem as a UUID, then set `pdf_uuid` to
      that UUID and `Status` to `2`.
    - Capture failure, invalid/missing PDF, import/runtime error, or unsupported
      publication: set `Status` to `-1`.
 
-The sorter processes rows sequentially, in `created_dt` then `pdf_uuid` order.
-It does not set an intermediate “processing” status. Until the final update, a
-row remains `1` or `-1`, so it is eligible for another run if the process exits
-before updating it. Failed rows with status `-1` are retried on every run.
+The sorter runs three workers concurrently. Each worker repeatedly claims one
+row in `created_dt` then `Links` order, captures it, and claims another. Status
+`3` keeps an article from being selected by another worker while its capture is
+in progress. Failed rows with status `-1` are retried on every run.
+
+There is no automatic expiry for status `3`: if the sorter exits unexpectedly,
+those rows remain claimed. After confirming that no sorter workers are still
+running and checking whether any PDF was already produced, manually return
+stale claims to the queue:
+
+```sql
+UPDATE public.screenshot_table_test
+SET "Status" = 1
+WHERE "Status" = 3;
+```
+
+Both statuses `1` and `-1` are eligible for capture, so resetting stale claims
+to `1` is sufficient.
 
 The generated PDF name is a UUID plus the `.pdf` extension. On success, the
 same UUID (without the extension) is saved in `pdf_uuid`, tying the database
@@ -290,8 +302,9 @@ screenshots, run:
 
 ## 8. Logging and failure behavior
 
-- No matching rows: prints a message and exits without importing screenshot
-  modules.
+- No row claimed: each worker exits without importing screenshot modules. The
+  queue may be empty or available rows may currently be locked by another
+  sorter.
 - PostgreSQL connection/query error: propagates and stops the run.
 - Missing `psycopg`: raises an installation instruction.
 - Import or capture error for an individual row: logs the exception, attempts
@@ -311,9 +324,11 @@ guarantee the row's final status.
 - Run [`Sorter.py`](./Sorter.py) for the PostgreSQL workflow. Running a source
   script directly invokes its legacy standalone workflow, which reads that
   script's Excel/CSV input and uses its local SQLite tracker.
-- The sorter is sequential and does not claim rows before capture. Avoid
-  running multiple sorter instances at the same time; concurrent instances
-  could capture the same queued row.
+- The sorter uses three workers and atomically claims each row before capture.
+  Multiple sorter instances can share the queue safely when `Links` values are
+  unique.
+- If the process exits unexpectedly, status `3` rows require manual recovery
+  after confirming no worker is still running; see the recovery SQL above.
 - A capture can produce a PDF but still end with `Status = -1` if the database
   update fails. Check the console and output directory before retrying.
 - Because `-1` rows are selected again, repeated failures will be retried on
@@ -356,7 +371,6 @@ run the update if the count is not exactly one.
 
 The reported live Harian Metro run confirmed that Playwright launched, captured
 the article, and wrote a valid-looking PDF; its subsequent database update
-failed because `pdf_uuid` was NULL. After the sorter change, syntax checks and
-mocked tests verified UUID extraction from the PDF filename, storage of that
-UUID with `Status = 2`, ctid-based row targeting, and failure status handling.
-The revised PostgreSQL update has not been run against the live database yet.
+failed because `pdf_uuid` was NULL. The three-worker claim flow has not been run
+against the live PostgreSQL table yet. Before relying on it, verify that
+`Links` values are unique and test the sorter against the configured database.
