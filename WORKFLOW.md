@@ -3,9 +3,9 @@
 ## 1. Purpose and scope
 
 [`Sorter.py`](./Sorter.py) is the entry point for processing rows in the PostgreSQL
-table configured in [`db_config.py`](./db_config.py). It selects rows whose
-`Status` is `1` or `-1`, dispatches each row to the screenshot code for its
-publication, validates the resulting PDF, and records the final status.
+table configured in [`db_config.py`](./db_config.py). It processes rows in
+`Status` phases `1`, `-1`, then `0`, dispatches each row to the screenshot code
+for its publication, validates the resulting PDF, and records the final status.
 
 The source-specific scripts are in [`Screenshot scripts/`](./Screenshot%20scripts).
 The sorter calls their `capture_one_article` functions directly. It does not
@@ -31,7 +31,8 @@ following columns:
 | `Title` | Article title passed to the screenshot script |
 | `Date` | Article date passed to the screenshot script |
 | `pdf_uuid` | UUID taken from the successful PDF filename; links the article row to its PDF |
-| `Status` | Integer queue state: `1` pending, `-1` failed/retry, `3` in progress, `2` complete |
+| `New Links` | `foto.bisnis.com` fallback URL attempted after an original Bisnis URL returns 404 |
+| `Status` | Integer queue state: `1` first pass, `-1` retry pass, `0` last retry stage (also used when both Bisnis URLs return 404), `3` in progress, `2` complete |
 | `created_dt` | Used to order rows; not otherwise processed |
 
 `pdf_uuid` may be NULL before capture. It is an output identifier, not the
@@ -44,23 +45,27 @@ mixed-case column names such as `"Publication"`, `"Links"`, `"Title"`, `"Date"`,
 and `"Status"`. The configured schema and table name are composed as SQL
 identifiers rather than interpolated as raw SQL.
 
-The worker's candidate selection is equivalent to:
+The sorter runs three queue phases in order: status `1`, then `-1`, then `0`.
+Each phase finishes before the next begins. During a phase, candidate selection
+is equivalent to:
 
 ```sql
-SELECT "Publication", "Links", "Title", "Date"
+SELECT "Publication", "Links", "Title", "Date", "Status"
 FROM public.screenshot_table_test
-WHERE "Status" IN (1, -1)
+WHERE "Status" = %s
+  AND NOT ("Links"::text = ANY(%s::text[]))
 ORDER BY "created_dt", "Links"
 LIMIT 1
 FOR UPDATE SKIP LOCKED;
 ```
 
-Each worker locks one available row, changes its status to `3`, then commits
-that short transaction before starting capture. `SKIP LOCKED` lets other
-workers or sorter instances claim different rows rather than wait for the
-claimed row. Status updates match the unique `Links` value and require the row
-to still be in status `3`. Each claim and final update is its own transaction;
-no database lock is held during browser capture.
+The first parameter is the phase status; the second is the set of links already
+attempted in that phase. Each worker locks one available row, changes its status
+to `3`, then commits that short transaction before starting capture.
+`SKIP LOCKED` lets other workers or sorter instances claim different rows
+rather than wait for the claimed row. Status updates match the unique `Links`
+value and require the row to still be in status `3`. Each claim and final update
+is its own transaction; no database lock is held during browser capture.
 
 ## 3. Publication dispatch
 
@@ -93,14 +98,15 @@ The configured mapping is:
 
 No fuzzy matching or aliasing is performed. If a publication value is not in
 this list, the sorter logs the unsupported value, sets that row's status to
-`-1`, and continues to the next row.
+the next failure status for its current phase, and continues to the next row.
 
 ## 4. Per-row processing
 
 For each selected row, the sorter:
 
-1. Claims one row by changing status `1` or `-1` to `3` in a short transaction.
-   Concurrent workers skip rows already locked or claimed.
+1. In each queue phase (`1`, `-1`, then `0`), claims one matching row by
+   changing its status to `3` in a short transaction. Concurrent workers skip
+   rows already locked or claimed.
 2. Converts the row to the metadata shape expected by the capture functions:
    `url` from `Links`, `publication` from `Publication`, `title` from `Title`,
    and `date` from `Date`. Date values with an `isoformat()` method are converted
@@ -116,13 +122,19 @@ For each selected row, the sorter:
 7. Updates the matching PostgreSQL row, only if its status remains `3`:
    - Valid PDF: parse the PDF filename stem as a UUID, then set `pdf_uuid` to
      that UUID and `Status` to `2`.
-   - Capture failure, invalid/missing PDF, import/runtime error, or unsupported
-     publication: set `Status` to `-1`.
+   - When a Bisnis fallback is attempted, store its `foto.bisnis.com` URL in
+     `New Links`. On successful capture, the PDF header shows the original URL
+     followed by `(Updated Link: <new URL>)`.
+   - Both the original Bisnis URL and its `foto.bisnis.com` fallback return
+     404: set `Status` to `0`.
+   - Other failure in the status `1` phase sets `Status` to `-1`; failure in
+     the `-1` phase sets it to `0`. A failed status `0` attempt remains `0`.
 
-The sorter runs three workers concurrently. Each worker repeatedly claims one
-row in `created_dt` then `Links` order, captures it, and claims another. Status
-`3` keeps an article from being selected by another worker while its capture is
-in progress. Failed rows with status `-1` are retried on every run.
+The sorter runs three workers concurrently within each phase. A row can be
+attempted at most once per phase per sorter run, so a failed status `0` row
+remains queued for a future run rather than being retried repeatedly in the
+same run. Status `3` keeps an article from being selected by another worker
+while its capture is in progress.
 
 There is no automatic expiry for status `3`: if the sorter exits unexpectedly,
 those rows remain claimed. After confirming that no sorter workers are still
@@ -135,15 +147,16 @@ SET "Status" = 1
 WHERE "Status" = 3;
 ```
 
-Both statuses `1` and `-1` are eligible for capture, so resetting stale claims
-to `1` is sufficient.
+Statuses `1`, `-1`, and `0` are eligible in their respective phases, so
+resetting stale claims to `1` is sufficient.
 
 The generated PDF name is a UUID plus the `.pdf` extension. On success, the
 same UUID (without the extension) is saved in `pdf_uuid`, tying the database
 row to the screenshot filename. The full PDF path is printed but is not stored
 in PostgreSQL; the table has no PDF-path column in the configured workflow.
-On a failed capture, the sorter sets `Status` to `-1` and leaves any existing
-`pdf_uuid` unchanged because no new successful screenshot UUID is available.
+On a failed capture, the sorter advances the status according to the current
+phase and leaves any existing `pdf_uuid` unchanged because no new successful
+screenshot UUID is available.
 
 ## 5. Capture implementation differences
 
@@ -182,6 +195,9 @@ the metadata dictionary. Their capture implementations differ slightly:
 - Berita Harian confirms the visible headline and article body, then captures
   the `.page-wrapper` container, including the headline, byline, and article
   media.
+- Bisnis uses the browser's native user agent. If Cloudflare returns a managed
+  challenge, the visible browser waits up to two minutes for an operator to
+  complete verification; the script does not solve or bypass challenges.
 - Borneo Post waits for the `article.post` headline and `.post-content`
   article text, then captures the article container. HTTP 403 responses stop
   retries and are reported as a possible site security/CAPTCHA challenge. To
@@ -307,10 +323,11 @@ screenshots, run:
   sorter.
 - PostgreSQL connection/query error: propagates and stops the run.
 - Missing `psycopg`: raises an installation instruction.
-- Import or capture error for an individual row: logs the exception, attempts
-  to set `Status = -1`, and continues.
-- Capture returns failure or the PDF check fails: sets `Status = -1` and
-  continues.
+- Import or capture error for an individual row: logs the exception and moves
+  the row to the next status phase (`1` to `-1`, `-1` to `0`); failures in the
+  status `0` phase remain at `0`.
+- Capture returns failure or the PDF check fails: follows the same status
+  transition, except when both Bisnis URL patterns return 404 (`Status = 0`).
 - PostgreSQL status update affects other than exactly one row: raises an error.
   The run stops because the database update cannot be confirmed.
 
@@ -329,10 +346,10 @@ guarantee the row's final status.
   unique.
 - If the process exits unexpectedly, status `3` rows require manual recovery
   after confirming no worker is still running; see the recovery SQL above.
-- A capture can produce a PDF but still end with `Status = -1` if the database
+- A capture can produce a PDF but still end with a failure status if the database
   update fails. Check the console and output directory before retrying.
-- Because `-1` rows are selected again, repeated failures will be retried on
-  each invocation. There is no retry limit or automatic delay in the sorter.
+- Failures move through statuses `1` to `-1` to `0`. Status `0` rows that still
+  fail remain queued for a later sorter run.
 - The metadata passed to capture functions is taken from the database, but
   whether each field appears in the final PDF depends on that source script's
   existing template.

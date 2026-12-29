@@ -4,7 +4,7 @@
 Bisnis.com Screenshot to PDF
 - Full-page screenshot → A4 PDF
 - Waits for article hydration (<h1 class="detailsTitleCaption">)
-- Uses rebrowser-playwright (pre‑patched for Cloudflare)
+- Uses Playwright and permits manual Cloudflare verification
 - SQLite tracking + resume support
 - Final Excel report with PDF filenames
 """
@@ -25,7 +25,12 @@ from io import BytesIO
 from urllib.parse import urlparse
 
 from PIL import Image
-from playwright.async_api import async_playwright, Browser, Playwright
+from playwright.async_api import (
+    TimeoutError as PlaywrightTimeoutError,
+    async_playwright,
+    Browser,
+    Playwright,
+)
 from fpdf import FPDF
 from openpyxl import load_workbook, Workbook
 
@@ -49,7 +54,8 @@ MAX_RETRIES      = 3
 CAPTURE_WIDTH    = 1280
 NAV_TIMEOUT_MS   = 45000
 SELECTOR_TIMEOUT_MS = 30000
-PER_URL_HARD_TIMEOUT_S = 180
+MANUAL_CHALLENGE_TIMEOUT_MS = 120000
+PER_URL_HARD_TIMEOUT_S = 240
 STAGGER_MAX_S    = 1.5
 
 # ── Headless mode: False is more reliable for Cloudflare ──
@@ -117,25 +123,14 @@ AD_PLACEHOLDER_SELECTORS = [
     'div[class*="native-ad"]', 'div[id*="ad-slot"]', 'div[id*="adSlot"]',
 ]
 
-# ── Extra headers ──
+# ── Language preference; Chromium supplies request-specific headers ──
 EXTRA_HEADERS = {
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
-    "Accept-Encoding": "gzip, deflate, br",
-    "Connection": "keep-alive",
-    "Upgrade-Insecure-Requests": "1",
-    "Sec-Fetch-Dest": "document",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-Site": "none",
-    "Sec-Fetch-User": "?1",
-    "Cache-Control": "max-age=0",
 }
 
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-]
+ARTICLE_CONTAINER_SELECTOR = (
+    "h1.detailsTitleCaption, h1.detail-title, .detailsTitle, article, .article-content"
+)
 
 # =============================================================================
 # URL HELPERS
@@ -156,6 +151,25 @@ def is_home_page(url: str) -> bool:
         return path in ('', '/')
     except Exception:
         return False
+
+def build_updated_bisnis_url(url: str) -> Optional[str]:
+    parsed = urlparse(url)
+    if (parsed.hostname or "").lower() != "kabar24.bisnis.com":
+        return None
+    return parsed._replace(
+        netloc="foto.bisnis.com",
+        query="",
+        fragment="",
+    ).geturl()
+
+async def is_bisnis_404(page, response) -> bool:
+    if response and response.status == 404:
+        return True
+    error_heading = page.locator("div.error-container h1")
+    return (
+        await error_heading.count() > 0
+        and (await error_heading.inner_text()).strip().casefold() == "error 404"
+    )
 
 # =============================================================================
 # CLEAN DATE (for Excel dates)
@@ -330,12 +344,16 @@ async def setup_ad_observer(page):
 # PDF CLASS
 # =============================================================================
 class PDFReport(FPDF):
-    def __init__(self, title, date_published, source_url):
+    def __init__(self, title, date_published, source_url, updated_url=None):
         super().__init__()
         self.title_text   = title
         self.publication  = "Bisnis.com"
         self.date         = date_published
-        self.url          = source_url
+        self.url          = (
+            f"{source_url} (Updated Link: {updated_url})"
+            if updated_url else source_url
+        )
+        self.url_target   = updated_url or source_url
         self.set_font("Helvetica", "", 11)
         self.compress = True
 
@@ -358,7 +376,7 @@ class PDFReport(FPDF):
         self.cell(text_width, 7, sanitize(self.publication), 0, 1)
         self.cell(text_width, 7, sanitize(f"Date Published: {self.date}"), 0, 1)
         self.set_font("Helvetica", "I", 8)
-        self.multi_cell(text_width, 4, sanitize(self.url), link=self.url)
+        self.multi_cell(text_width, 4, sanitize(self.url), link=self.url_target)
         self.ln(2)
 
     def footer(self):
@@ -458,10 +476,8 @@ class BrowserManager:
 
     async def new_context(self):
         browser = await self.get_browser()
-        ua = random.choice(USER_AGENTS)
         return await browser.new_context(
             viewport={"width": CAPTURE_WIDTH, "height": 900},
-            user_agent=ua,
             locale="en-US",
             timezone_id="Asia/Jakarta",
             extra_http_headers=EXTRA_HEADERS,
@@ -498,6 +514,30 @@ async def _route_blocker(route):
         return
     await route.continue_()
 
+def is_cloudflare_challenge(response) -> bool:
+    return (
+        response is not None
+        and response.status == 403
+        and response.headers.get("cf-mitigated", "").casefold() == "challenge"
+    )
+
+async def wait_for_manual_verification(page) -> None:
+    print(
+        "      Cloudflare verification required. Complete it in the browser "
+        f"window within {MANUAL_CHALLENGE_TIMEOUT_MS // 1000} seconds."
+    )
+    try:
+        await page.wait_for_selector(
+            ARTICLE_CONTAINER_SELECTOR,
+            state="visible",
+            timeout=MANUAL_CHALLENGE_TIMEOUT_MS,
+        )
+    except PlaywrightTimeoutError as error:
+        raise RuntimeError(
+            "HTTP 403: Cloudflare verification was not completed; "
+            "the article did not load."
+        ) from error
+
 # =============================================================================
 # CORE CAPTURE FUNCTION
 # =============================================================================
@@ -505,6 +545,8 @@ async def _capture_inner(metadata: dict, browser_manager: BrowserManager) -> Tup
     url   = metadata["url"]
     title = metadata.get("title") or "Bisnis Article"
     date  = format_date_for_pdf(metadata.get("date", ""))
+    metadata.pop("new_link", None)
+    metadata.pop("status_override", None)
 
     pdf_filename = f"{uuid.uuid4().hex}.pdf"
     pdf_path     = OUTPUT_ROOT / pdf_filename
@@ -524,17 +566,34 @@ async def _capture_inner(metadata: dict, browser_manager: BrowserManager) -> Tup
 
         print(f"      Navigating to {url[:80]}...")
         response = await page.goto(url, wait_until="networkidle", timeout=NAV_TIMEOUT_MS)
+        updated_url = None
+        if await is_bisnis_404(page, response):
+            updated_url = build_updated_bisnis_url(url)
+            if updated_url is None:
+                raise Exception(f"HTTP 404: no Bisnis fallback URL for {url}")
+            metadata["new_link"] = updated_url
+            print(f"      ⚠️  Got 404 – retrying with {updated_url}")
+            response = await page.goto(
+                updated_url, wait_until="networkidle", timeout=NAV_TIMEOUT_MS
+            )
+            if await is_bisnis_404(page, response):
+                metadata["status_override"] = 0
+                raise Exception(
+                    f"HTTP 404 for both original and updated URLs: {url} | {updated_url}"
+                )
         if response and response.status >= 400:
-            if response.status == 403:
-                print("      ⚠️  Got 403 – will retry with fresh context...")
-                raise Exception("HTTP 403")
-            raise Exception(f"HTTP {response.status}")
+            if is_cloudflare_challenge(response):
+                await wait_for_manual_verification(page)
+            elif response.status == 403:
+                raise Exception("HTTP 403: access denied without a Cloudflare challenge")
+            else:
+                raise Exception(f"HTTP {response.status}")
 
         # ── Wait for the article to hydrate ──
         print("      Waiting for article container (hydration)...")
         try:
             await page.wait_for_selector(
-                'h1.detailsTitleCaption, h1.detail-title, .detailsTitle, article, .article-content',
+                ARTICLE_CONTAINER_SELECTOR,
                 timeout=SELECTOR_TIMEOUT_MS,
             )
             print("      ✅ Article container found.")
@@ -673,7 +732,7 @@ async def _capture_inner(metadata: dict, browser_manager: BrowserManager) -> Tup
         if not strips:
             raise Exception("No strips generated")
 
-        pdf = PDFReport(title, date, url)
+        pdf = PDFReport(title, date, url, updated_url)
         for sp in strips:
             pdf.add_strip_page(sp)
             sp.unlink(missing_ok=True)

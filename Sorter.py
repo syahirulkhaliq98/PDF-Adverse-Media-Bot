@@ -6,7 +6,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 SCREENSHOT_SCRIPTS_DIR = PROJECT_ROOT / "Screenshot scripts"
@@ -65,13 +65,18 @@ def qualified_table(sql: Any, schema: str, table: str) -> Any:
     return sql.Identifier(schema, table)
 
 
-def claim_next_row(connection: Any) -> Optional[Dict[str, Any]]:
+def claim_next_row(
+    connection: Any,
+    queue_status: int,
+    attempted_links: Set[str],
+) -> Optional[Dict[str, Any]]:
     from psycopg.rows import dict_row
     from psycopg import sql
 
     select_query = sql.SQL(
-        'SELECT {publication}, {links}, {title}, {date} '
-        'FROM {table} WHERE {status} IN (1, -1) '
+        'SELECT {publication}, {links}, {title}, {date}, {status} '
+        'FROM {table} WHERE {status} = %s '
+        'AND NOT ({links}::text = ANY(%s::text[])) '
         'ORDER BY {created}, {links} LIMIT 1 FOR UPDATE SKIP LOCKED'
     ).format(
         publication=sql.Identifier("Publication"),
@@ -84,7 +89,7 @@ def claim_next_row(connection: Any) -> Optional[Dict[str, Any]]:
     )
     update_query = sql.SQL(
         'UPDATE {table} SET {status} = %s '
-        'WHERE {links} = %s AND {status} IN (1, -1)'
+        'WHERE {links} = %s AND {status} = %s'
     ).format(
         table=qualified_table(sql, DB_SCHEMA, DB_TABLE),
         links=sql.Identifier("Links"),
@@ -93,18 +98,22 @@ def claim_next_row(connection: Any) -> Optional[Dict[str, Any]]:
 
     with connection.transaction():
         with connection.cursor(row_factory=dict_row) as cursor:
-            cursor.execute(select_query)
+            cursor.execute(select_query, (queue_status, list(attempted_links)))
             row = cursor.fetchone()
             if row is None:
                 return None
 
-            cursor.execute(update_query, (PROCESSING_STATUS, row["Links"]))
+            cursor.execute(
+                update_query,
+                (PROCESSING_STATUS, row["Links"], queue_status),
+            )
             if cursor.rowcount != 1:
                 raise RuntimeError(
                     "Expected Links to identify exactly one queued row; "
                     f"found {cursor.rowcount} rows for {row['Links']!r}. "
                     "The claim was rolled back."
                 )
+    attempted_links.add(row["Links"])
     return row
 
 
@@ -113,10 +122,22 @@ def update_status(
     link: str,
     status: int,
     screenshot_uuid: Optional[uuid.UUID] = None,
+    new_link: Optional[str] = None,
 ) -> None:
     from psycopg import sql
 
-    if screenshot_uuid is None:
+    if new_link is not None and screenshot_uuid is None:
+        query = sql.SQL(
+            "UPDATE {table} SET {status} = %s, {new_links} = %s "
+            "WHERE {links} = %s AND {status} = %s"
+        ).format(
+            table=qualified_table(sql, DB_SCHEMA, DB_TABLE),
+            links=sql.Identifier("Links"),
+            status=sql.Identifier("Status"),
+            new_links=sql.Identifier("New Links"),
+        )
+        parameters = (status, new_link, link, PROCESSING_STATUS)
+    elif screenshot_uuid is None:
         query = sql.SQL(
             "UPDATE {table} SET {status} = %s "
             "WHERE {links} = %s AND {status} = %s"
@@ -126,6 +147,18 @@ def update_status(
             status=sql.Identifier("Status"),
         )
         parameters = (status, link, PROCESSING_STATUS)
+    elif new_link is not None:
+        query = sql.SQL(
+            "UPDATE {table} SET {status} = %s, {pdf_uuid} = %s, {new_links} = %s "
+            "WHERE {links} = %s AND {status} = %s"
+        ).format(
+            table=qualified_table(sql, DB_SCHEMA, DB_TABLE),
+            links=sql.Identifier("Links"),
+            status=sql.Identifier("Status"),
+            pdf_uuid=sql.Identifier("pdf_uuid"),
+            new_links=sql.Identifier("New Links"),
+        )
+        parameters = (status, screenshot_uuid, new_link, link, PROCESSING_STATUS)
     else:
         query = sql.SQL(
             "UPDATE {table} SET {status} = %s, {pdf_uuid} = %s "
@@ -217,11 +250,22 @@ async def capture_article(
     return True, str(pdf_path), screenshot_uuid
 
 
-async def process_worker(worker_id: int, psycopg: Any) -> int:
+def failure_status(metadata: Dict[str, Any], attempted_status: int) -> int:
+    if metadata.get("status_override") == 0:
+        return 0
+    return -1 if attempted_status == 1 else 0
+
+
+async def process_worker(
+    worker_id: int,
+    psycopg: Any,
+    queue_status: int,
+    attempted_links: Set[str],
+) -> int:
     processed = 0
     with psycopg.connect(**DB_CONFIG) as connection:
         while True:
-            row = claim_next_row(connection)
+            row = claim_next_row(connection, queue_status, attempted_links)
             if row is None:
                 return processed
 
@@ -239,7 +283,11 @@ async def process_worker(worker_id: int, psycopg: Any) -> int:
                     f"No screenshot script configured for publication {publication!r}"
                 )
                 print(f"  FAILED: {reason}")
-                update_status(connection, link, -1)
+                update_status(
+                    connection,
+                    link,
+                    failure_status(metadata, queue_status),
+                )
                 continue
 
             try:
@@ -253,25 +301,51 @@ async def process_worker(worker_id: int, psycopg: Any) -> int:
                     )
             except Exception as error:
                 print(f"  FAILED: {type(error).__name__}: {error}")
-                update_status(connection, link, -1)
+                update_status(
+                    connection,
+                    link,
+                    failure_status(metadata, queue_status),
+                    new_link=metadata.get("new_link"),
+                )
                 continue
 
             if success:
-                update_status(connection, link, 2, screenshot_uuid)
+                update_status(
+                    connection,
+                    link,
+                    2,
+                    screenshot_uuid,
+                    new_link=metadata.get("new_link"),
+                )
                 print(f"  DONE: {result} (pdf_uuid={screenshot_uuid})")
             else:
-                update_status(connection, link, -1)
+                update_status(
+                    connection,
+                    link,
+                    failure_status(metadata, queue_status),
+                    new_link=metadata.get("new_link"),
+                )
                 print(f"  FAILED: {result}")
 
 
 async def process_rows(psycopg: Any) -> int:
-    worker_results = await asyncio.gather(
-        *(
-            process_worker(worker_id, psycopg)
-            for worker_id in range(1, WORKER_CONCURRENCY + 1)
+    processed = 0
+    for queue_status in (1, -1, 0):
+        print(f"Processing queue status {queue_status}.")
+        attempted_links: Set[str] = set()
+        worker_results = await asyncio.gather(
+            *(
+                process_worker(
+                    worker_id,
+                    psycopg,
+                    queue_status,
+                    attempted_links,
+                )
+                for worker_id in range(1, WORKER_CONCURRENCY + 1)
+            )
         )
-    )
-    return sum(worker_results)
+        processed += sum(worker_results)
+    return processed
 
 
 async def main() -> None:
